@@ -1,0 +1,6 @@
+{
+  "name": "rattle_sip_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-sip (wire framing & bounds conservation).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record PacketSpec : Type 0 where
+  pub hdr_len : ℕ
+  pub payload_len : ℕ
+
+unfoldable pub packet_len : PacketSpec → ℕ
+packet_len p = p.hdr_len + p.payload_len
+
+pub theorem_payload_recovery :
+    (p : PacketSpec) → packet_len p - p.hdr_len ≡ p.payload_len
+unfolding packet_len
+theorem_payload_recovery p = add-sub_cancel_left p.hdr_len p.payload_len
+
+pub theorem_header_recovery :
+    (p : PacketSpec) → packet_len p - p.payload_len ≡ p.hdr_len
+unfolding packet_len
+theorem_header_recovery p = add-sub_cancel p.hdr_len p.payload_len
+
+pub theorem_split_conservation :
+    (total off : ℕ) → off ≤ total → off + (total - off) ≡ total
+theorem_split_conservation _ _ h = add-sub_of_le h
+
+pub theorem_cursor_monotonic :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_cursor_monotonic _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c

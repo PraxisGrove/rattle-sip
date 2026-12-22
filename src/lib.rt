@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-sip`: Pure-Rattle RFC 3261 SIP (Session Initiation Protocol) message parser/serializer
+//! and RFC 8866 SDP (Session Description Protocol) media & ICE session codec.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SipError {
+    Incomplete,
+    InvalidStartLine,
+    InvalidHeader,
+    InvalidStatusCode,
+    InvalidSdpLine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartLine {
+    Request {
+        method: String,
+        uri: String,
+        version: String,
+    },
+    Response {
+        version: String,
+        status_code: u16,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SipMessage {
+    pub start_line: StartLine,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl SipMessage {
+    pub fn new_request(method: &str, uri: &str) -> SipMessage {
+        SipMessage {
+            start_line: StartLine::Request {
+                method: String::from(method),
+                uri: String::from(uri),
+                version: String::from("SIP/2.0"),
+            },
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn new_response(status_code: u16, reason: &str) -> SipMessage {
+        SipMessage {
+            start_line: StartLine::Response {
+                version: String::from("SIP/2.0"),
+                status_code,
+                reason: String::from(reason),
+            },
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn add_header(&mut self, name: &str, value: &str) {
+        self.headers.push((String::from(name), String::from(value)));
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let short = compact_header_alias(name);
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case(name) || short.map(|s| k.eq_ignore_ascii_case(s)).unwrap_or(false) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn set_body(&mut self, content_type: &str, body: Vec<u8>) {
+        self.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("Content-Type")
+                && !k.eq_ignore_ascii_case("c")
+                && !k.eq_ignore_ascii_case("Content-Length")
+                && !k.eq_ignore_ascii_case("l")
+        });
+        self.add_header("Content-Type", content_type);
+        self.add_header("Content-Length", &body.len().to_string());
+        self.body = body;
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = String::new();
+        match &self.start_line {
+            StartLine::Request { method, uri, version } => {
+                out.push_str(method);
+                out.push(' ');
+                out.push_str(uri);
+                out.push(' ');
+                out.push_str(version);
+                out.push_str("\r\n");
+            }
+            StartLine::Response { version, status_code, reason } => {
+                out.push_str(version);
+                out.push(' ');
+                out.push_str(&status_code.to_string());
+                out.push(' ');
+                out.push_str(reason);
+                out.push_str("\r\n");
+            }
+        }
+        let mut has_cl = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("Content-Length") || k.eq_ignore_ascii_case("l") {
+                has_cl = true;
+            }
+            out.push_str(k);
+            out.push_str(": ");
+            out.push_str(v);
+            out.push_str("\r\n");
+        }
+        if !has_cl {
+            out.push_str("Content-Length: ");
+            out.push_str(&self.body.len().to_string());
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&self.body);
+        bytes
+    }
+
+    pub fn parse(input: &[u8]) -> Result<(SipMessage, usize), SipError> {
+        let Some(hdr_end) = find_subslice(input, b"\r\n\r\n") else {
+            return Err(SipError::Incomplete);
+        };
+        let hdr_str = core::str::from_utf8(&input[0..hdr_end]).map_err(|_| SipError::InvalidHeader)?;
+        let mut lines = hdr_str.split("\r\n");
+        let first = lines.next().ok_or(SipError::InvalidStartLine)?;
+        let start_line = if first.starts_with("SIP/") {
+            let mut parts = first.splitn(3, ' ');
+            let version = String::from(parts.next().ok_or(SipError::InvalidStartLine)?);
+            let code_s = parts.next().ok_or(SipError::InvalidStartLine)?;
+            let status_code: u16 = code_s.parse().map_err(|_| SipError::InvalidStatusCode)?;
+            let reason = String::from(parts.next().unwrap_or(""));
+            StartLine::Response { version, status_code, reason }
+        } else {
+            let mut parts = first.splitn(3, ' ');
+            let method = String::from(parts.next().ok_or(SipError::InvalidStartLine)?);
+            let uri = String::from(parts.next().ok_or(SipError::InvalidStartLine)?);
+            let version = String::from(parts.next().ok_or(SipError::InvalidStartLine)?);
+            StartLine::Request { method, uri, version }
+        };
+
+        let mut headers = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let Some(colon) = line.find(':') else {
+                return Err(SipError::InvalidHeader);
+            };
+            headers.push((
+                String::from(line[0..colon].trim()),
+                String::from(line[colon + 1..].trim()),
+            ));
+        }
+
+        let body_start = hdr_end + 4;
+        let msg_tmp = SipMessage { start_line: start_line.clone(), headers: headers.clone(), body: Vec::new() };
+        let cl: usize = msg_tmp
+            .header("Content-Length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if input.len() < body_start + cl {
+            return Err(SipError::Incomplete);
+        }
+        let body = input[body_start..body_start + cl].to_vec();
+        Ok((SipMessage { start_line, headers, body }, body_start + cl))
+    }
+}
+
+fn compact_header_alias(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("Call-ID") { Some("i") }
+    else if name.eq_ignore_ascii_case("Contact") { Some("m") }
+    else if name.eq_ignore_ascii_case("Content-Length") { Some("l") }
+    else if name.eq_ignore_ascii_case("Content-Type") { Some("c") }
+    else if name.eq_ignore_ascii_case("From") { Some("f") }
+    else if name.eq_ignore_ascii_case("To") { Some("t") }
+    else if name.eq_ignore_ascii_case("Via") { Some("v") }
+    else { None }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8866 Session Description Protocol (SDP)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdpMedia {
+    pub media: String,
+    pub port: u16,
+    pub proto: String,
+    pub fmts: Vec<String>,
+    pub attributes: Vec<(String, Option<String>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdpSession {
+    pub version: u8,
+    pub origin: String,
+    pub session_name: String,
+    pub connection: Option<String>,
+    pub attributes: Vec<(String, Option<String>)>,
+    pub media: Vec<SdpMedia>,
+}
+
+impl SdpSession {
+    pub fn parse(text: &str) -> Result<SdpSession, SipError> {
+        let mut sdp = SdpSession {
+            version: 0,
+            origin: String::new(),
+            session_name: String::new(),
+            connection: None,
+            attributes: Vec::new(),
+            media: Vec::new(),
+        };
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            if line.len() < 2 || &line[1..2] != "=" {
+                return Err(SipError::InvalidSdpLine);
+            }
+            let key = line.as_bytes()[0];
+            let val = &line[2..];
+            match key {
+                b'v' => sdp.version = val.parse().map_err(|_| SipError::InvalidSdpLine)?,
+                b'o' => sdp.origin = String::from(val),
+                b's' => sdp.session_name = String::from(val),
+                b'c' => sdp.connection = Some(String::from(val)),
+                b'm' => {
+                    let parts: Vec<&str> = val.split_whitespace().collect();
+                    if parts.len() < 4 {
+                        return Err(SipError::InvalidSdpLine);
+                    }
+                    let port: u16 = parts[1].parse().map_err(|_| SipError::InvalidSdpLine)?;
+                    sdp.media.push(SdpMedia {
+                        media: String::from(parts[0]),
+                        port,
+                        proto: String::from(parts[2]),
+                        fmts: parts[3..].iter().map(|s| String::from(*s)).collect(),
+                        attributes: Vec::new(),
+                    });
+                }
+                b'a' => {
+                    let attr = match val.find(':') {
+                        Some(pos) => (String::from(&val[..pos]), Some(String::from(&val[pos + 1..]))),
+                        None => (String::from(val), None),
+                    };
+                    if let Some(last_m) = sdp.media.last_mut() {
+                        last_m.attributes.push(attr);
+                    } else {
+                        sdp.attributes.push(attr);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(sdp)
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("v={}\r\no={}\r\ns={}\r\n", self.version, self.origin, self.session_name));
+        if let Some(ref c) = self.connection {
+            out.push_str(&format!("c={}\r\n", c));
+        }
+        out.push_str("t=0 0\r\n");
+        for (k, v) in &self.attributes {
+            match v {
+                Some(val) => out.push_str(&format!("a={}:{}\r\n", k, val)),
+                None => out.push_str(&format!("a={}\r\n", k)),
+            }
+        }
+        for m in &self.media {
+            out.push_str(&format!("m={} {} {} {}\r\n", m.media, m.port, m.proto, m.fmts.join(" ")));
+            for (k, v) in &m.attributes {
+                match v {
+                    Some(val) => out.push_str(&format!("a={}:{}\r\n", k, val)),
+                    None => out.push_str(&format!("a={}\r\n", k)),
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3261_sip_invite_and_rfc8866_sdp_roundtrip() {
+        let sdp_text = concat!(
+            "v=0\r\n",
+            "o=alice 2890844526 2890844526 IN IP4 192.0.2.10\r\n",
+            "s=Voice Session\r\n",
+            "c=IN IP4 192.0.2.10\r\n",
+            "t=0 0\r\n",
+            "m=audio 49170 RTP/AVP 111\r\n",
+            "a=rtpmap:111 opus/48000/2\r\n",
+            "a=sendrecv\r\n"
+        );
+        let sdp = SdpSession::parse(sdp_text).unwrap();
+        assert_eq!(sdp.media.len(), 1);
+        assert_eq!(sdp.media[0].port, 49170);
+        assert_eq!(SdpSession::parse(&sdp.encode()).unwrap(), sdp);
+
+        let mut invite = SipMessage::new_request("INVITE", "sip:bob@praxis.dev");
+        invite.add_header("Via", "SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK776asdhds");
+        invite.add_header("f", "<sip:alice@praxis.dev>;tag=1928301774");
+        invite.add_header("t", "<sip:bob@praxis.dev>");
+        invite.add_header("i", "a84b4c76e66710@192.0.2.10");
+        invite.add_header("CSeq", "314159 INVITE");
+        invite.set_body("application/sdp", sdp.encode().into_bytes());
+
+        let wire = invite.encode();
+        let (parsed, consumed) = SipMessage::parse(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(parsed.header("Call-ID"), Some("a84b4c76e66710@192.0.2.10"));
+        assert_eq!(parsed.header("From"), Some("<sip:alice@praxis.dev>;tag=1928301774"));
+        let parsed_sdp = SdpSession::parse(core::str::from_utf8(&parsed.body).unwrap()).unwrap();
+        assert_eq!(parsed_sdp, sdp);
+    }
+}
